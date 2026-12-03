@@ -104,120 +104,56 @@ A good harness doesn't always mean more parts.
 
 ## A roughly 100-line harness: invoice tracking
 
-Let's leave theory and write a harness by hand. The scenario is the invoice
-tracking project we use across the series. Here's what we ask the agent:
+To see what all of this looks like in code, I wrote a small harness for the
+series' invoice-tracking project. We give the agent two tools: `list_overdue`,
+which lists overdue invoices, and `mark_paid`, which marks an invoice as paid.
+Then we ask:
 
 ```text
 Today is 2026-12-03. List the overdue invoices, mark Acme's overdue invoice
 as paid and give a short summary.
 ```
 
-We give the agent two tools: `list_overdue` (read) and `mark_paid` (changes
-state). The full code is Python using the Anthropic SDK; I'll show the key parts.
+The heart of the harness is this loop, written with the Anthropic SDK:
 
-**1. Tools are plain functions; the model knows them through a schema:**
+```javascript
+async function runAgent(client, task, approve, maxTurns = MAX_TURNS) {
+  const messages = [{ role: "user", content: task }];
 
-```python
-def list_overdue(today: str) -> list:
-    return [i for i in INVOICES if not i["paid"] and i["due"] < today]
+  for (let turn = 1; turn <= maxTurns; turn++) {
+    const resp = await client.messages.create({
+      model: MODEL, max_tokens: 1024, system: SYSTEM, tools, messages,
+    });
+    messages.push({ role: "assistant", content: resp.content });
 
-def mark_paid(invoice_id: str) -> dict:
-    for inv in INVOICES:
-        if inv["id"] == invoice_id:
-            inv["paid"] = True
-            return inv
-    raise ValueError(f"Invoice not found: {invoice_id}")
+    if (resp.stop_reason !== "tool_use") {
+      return resp.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+    }
 
-HANDLERS = {"list_overdue": list_overdue, "mark_paid": mark_paid}
-NEEDS_APPROVAL = {"mark_paid"}  # state-changing tools go through a human
-```
+    const results = [];
+    for (const block of resp.content.filter((b) => b.type === "tool_use")) {
+      const res = await execute(block, approve);
+      console.log(`[turn ${turn}] ${block.name}(${JSON.stringify(block.input)}) -> ${res.content.slice(0, 80)}`);
+      results.push(res);
+    }
+    messages.push({ role: "user", content: results });
+  }
 
-The model never calls these functions directly. It only says "I want to call
-this tool with these arguments". The harness makes the call.
-
-**2. The execution layer: permission check and error handling**
-
-```python
-def execute(block, approve) -> dict:
-    result = {"type": "tool_result", "tool_use_id": block.id}
-    if block.name in NEEDS_APPROVAL and not approve(block.name, block.input):
-        return {**result, "content": "User denied this action.", "is_error": True}
-    try:
-        output = HANDLERS[block.name](**block.input)
-        return {**result, "content": json.dumps(output, ensure_ascii=False)}
-    except Exception as exc:  # errors go back to the model, not up the stack
-        return {**result, "content": f"Error: {exc}", "is_error": True}
-```
-
-Two important decisions live here. State-changing tools ask a human first. And
-errors go back to the model instead of crashing the program, so when the model
-passes a nonexistent invoice number it can see that and correct itself.
-
-**3. The agent loop itself:**
-
-```python
-def run_agent(client, task: str, approve, max_turns: int = MAX_TURNS) -> str:
-    messages = [{"role": "user", "content": task}]
-    for turn in range(1, max_turns + 1):
-        resp = client.messages.create(
-            model=MODEL, max_tokens=1024, system=SYSTEM,
-            tools=TOOLS, messages=messages,
-        )
-        messages.append({"role": "assistant", "content": resp.content})
-
-        if resp.stop_reason != "tool_use":
-            return "".join(b.text for b in resp.content if b.type == "text")
-
-        results = []
-        for block in resp.content:
-            if block.type == "tool_use":
-                res = execute(block, approve)
-                print(f"[turn {turn}] {block.name}({block.input}) -> {res['content'][:80]}")
-                results.append(res)
-        messages.append({"role": "user", "content": results})
-
-    raise RuntimeError(f"Stopped after {max_turns} turns without a final answer.")
+  throw new Error(`Stopped after ${maxTurns} turns without a final answer.`);
+}
 ```
 
 All the "agency" is in this loop: while the model asks for tools, run them,
-return the results, and continue until the model stops. `max_turns` is the
-seatbelt against infinite loops. The `print` line is observability in its most
-basic form.
+return the results, and continue until the model stops. The model never calls
+the functions itself; it only says "I want to call this tool with these
+arguments", and the harness makes the call.
 
-### Does it actually work?
-
-Hitting a real model every time you test a harness is slow and gives
-non-deterministic results. So the tests use a fake client that returns objects
-shaped like the Anthropic SDK's responses. The model's replies are scripted;
-the harness code is exactly the same. We test four behaviors:
-
-1. Do tool results go back to the model with the right `tool_use_id`?
-2. If the user denies approval, does the invoice really stay unpaid?
-3. Does the error for a nonexistent invoice (`F-999`) reach the model?
-4. Is a model that keeps repeating itself stopped at the `max_turns` limit?
-
-```bash
-$ python3 -m pytest -v
-test_harness.py::test_tool_results_are_fed_back PASSED                   [ 25%]
-test_harness.py::test_denied_action_does_not_change_state PASSED         [ 50%]
-test_harness.py::test_tool_error_goes_back_to_model PASSED               [ 75%]
-test_harness.py::test_turn_limit_stops_runaway_loop PASSED               [100%]
-
-============================== 4 passed in 0.04s ===============================
-```
-
-On a successful run, the harness log looks like this:
-
-```text
-[turn 1] list_overdue({'today': '2026-12-03'}) -> [{"id": "F-101", "customer": "Acme", "amount": 1200, "due": "2026-11-20", "paid"
-[turn 2] mark_paid({'invoice_id': 'F-101'}) -> {"id": "F-101", "customer": "Acme", "amount": 1200, "due": "2026-11-20", "paid":
-```
-
-One note: the first version of the tests was wrong. Because the harness appends
-to the same `messages` list at every step, the "second call" recorded by the
-fake client actually showed the list's final state. It's a trap you'll also hit
-when logging a harness: when you record something, store a copy of that moment,
-not a reference.
+The `execute` function, which actually runs the tool, holds two decisions.
+State-changing tools like `mark_paid` ask a human first. And when a tool fails,
+the program doesn't crash; the error goes back to the model flagged with
+`is_error`, so if the model passed a nonexistent invoice number it can see that
+and correct itself. `maxTurns` is the seatbelt against infinite loops, and the
+`console.log` line is observability in its most basic form.
 
 These roughly 100 lines are a tiny slice of what Claude Code does. But the
 skeleton is the same: loop, tools, permission gate, error feedback, limit and log.

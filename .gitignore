@@ -74,7 +74,5 @@ _lab/vibe-coding-araclari/src/data.js
 _lab/vibe-coding-araclari/src/server.js
 _lab/vibe-coding-araclari/src/validators/faturaValidator.js
 _lab/vibe-coding-araclari/test/faturalar.test.js
-_lab/agent-harness/harness.py
-_lab/agent-harness/test_harness.py
-_lab/agent-harness/__pycache__/harness.cpython-310.pyc
-_lab/agent-harness/__pycache__/test_harness.cpython-310-pytest-9.2.0.pyc
+_lab/agent-harness/harness.js
+_lab/agent-harness/harness.test.js

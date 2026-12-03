@@ -97,120 +97,55 @@ harness her zaman daha fazla parça demek değil.
 
 ## Yaklaşık 100 satırlık bir harness: fatura takibi
 
-Teoriyi bırakıp elle bir harness yazalım. Senaryo, serinin geri kalanında
-kullandığımız fatura takibi projesi. Ajandan istediğimiz şu:
+Bütün bunların kodda neye karşılık geldiğini görmek için serideki fatura takibi
+projesine küçük bir harness yazdım. Ajana iki araç veriyoruz: vadesi geçmiş
+faturaları listeleyen `list_overdue` ve bir faturayı ödendi işaretleyen
+`mark_paid`. Sonra şunu istiyoruz:
 
 ```text
 Bugün 2026-12-03. Vadesi geçmiş faturaları listele, Acme'nin vadesi geçmiş
 faturasını ödendi olarak işaretle ve kısa bir özet ver.
 ```
 
-Ajana iki araç veriyoruz: `list_overdue` (okuma) ve `mark_paid` (durum
-değiştirme). Kodun tamamı Python'da ve Anthropic SDK'sını kullanıyor; burada
-önemli parçaları gösteriyorum.
+Harness'ın kalbi, Anthropic SDK'sıyla yazılmış şu döngü:
 
-**1. Araçlar düz fonksiyonlar, model onları şema üzerinden tanır:**
+```javascript
+async function runAgent(client, task, approve, maxTurns = MAX_TURNS) {
+  const messages = [{ role: "user", content: task }];
 
-```python
-def list_overdue(today: str) -> list:
-    return [i for i in INVOICES if not i["paid"] and i["due"] < today]
+  for (let turn = 1; turn <= maxTurns; turn++) {
+    const resp = await client.messages.create({
+      model: MODEL, max_tokens: 1024, system: SYSTEM, tools, messages,
+    });
+    messages.push({ role: "assistant", content: resp.content });
 
-def mark_paid(invoice_id: str) -> dict:
-    for inv in INVOICES:
-        if inv["id"] == invoice_id:
-            inv["paid"] = True
-            return inv
-    raise ValueError(f"Invoice not found: {invoice_id}")
+    if (resp.stop_reason !== "tool_use") {
+      return resp.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+    }
 
-HANDLERS = {"list_overdue": list_overdue, "mark_paid": mark_paid}
-NEEDS_APPROVAL = {"mark_paid"}  # state-changing tools go through a human
-```
+    const results = [];
+    for (const block of resp.content.filter((b) => b.type === "tool_use")) {
+      const res = await execute(block, approve);
+      console.log(`[turn ${turn}] ${block.name}(${JSON.stringify(block.input)}) -> ${res.content.slice(0, 80)}`);
+      results.push(res);
+    }
+    messages.push({ role: "user", content: results });
+  }
 
-Model bu fonksiyonları hiçbir zaman doğrudan çağırmıyor. Sadece "şu aracı şu
-argümanlarla çağırmak istiyorum" diyor. Çağrıyı yapan harness.
-
-**2. Çalıştırma katmanı: izin kontrolü ve hata yakalama**
-
-```python
-def execute(block, approve) -> dict:
-    result = {"type": "tool_result", "tool_use_id": block.id}
-    if block.name in NEEDS_APPROVAL and not approve(block.name, block.input):
-        return {**result, "content": "User denied this action.", "is_error": True}
-    try:
-        output = HANDLERS[block.name](**block.input)
-        return {**result, "content": json.dumps(output, ensure_ascii=False)}
-    except Exception as exc:  # errors go back to the model, not up the stack
-        return {**result, "content": f"Error: {exc}", "is_error": True}
-```
-
-Burada iki önemli karar var. Durum değiştiren araçlar önce bir insana soruluyor.
-Hatalar da programı çökertmek yerine modele geri gönderiliyor, böylece model
-olmayan bir fatura numarası verdiğinde bunu görüp düzeltebiliyor.
-
-**3. Ajan döngüsünün kendisi:**
-
-```python
-def run_agent(client, task: str, approve, max_turns: int = MAX_TURNS) -> str:
-    messages = [{"role": "user", "content": task}]
-    for turn in range(1, max_turns + 1):
-        resp = client.messages.create(
-            model=MODEL, max_tokens=1024, system=SYSTEM,
-            tools=TOOLS, messages=messages,
-        )
-        messages.append({"role": "assistant", "content": resp.content})
-
-        if resp.stop_reason != "tool_use":
-            return "".join(b.text for b in resp.content if b.type == "text")
-
-        results = []
-        for block in resp.content:
-            if block.type == "tool_use":
-                res = execute(block, approve)
-                print(f"[turn {turn}] {block.name}({block.input}) -> {res['content'][:80]}")
-                results.append(res)
-        messages.append({"role": "user", "content": results})
-
-    raise RuntimeError(f"Stopped after {max_turns} turns without a final answer.")
+  throw new Error(`Stopped after ${maxTurns} turns without a final answer.`);
+}
 ```
 
 Bütün "ajanlık" bu döngüde: model araç istedikçe çalıştır, sonucu geri ver,
-model durana kadar devam et. `max_turns` ise sonsuz döngüye karşı emniyet
-kemeri. `print` satırı da en ilkel hâliyle gözlemlenebilirlik.
+model durana kadar devam et. Model fonksiyonları hiçbir zaman kendisi çağırmıyor;
+sadece "şu aracı şu argümanlarla çağırmak istiyorum" diyor, çağrıyı harness yapıyor.
 
-### Gerçekten çalışıyor mu?
-
-Harness'ı test etmek için her seferinde gerçek bir modele istek atmak hem
-yavaş hem de sonucu belirsiz. Bu yüzden testlerde, Anthropic SDK'sının döndürdüğü
-nesnelerle aynı yapıda cevaplar üreten sahte bir istemci kullandım. Modelin
-cevapları önceden yazılı, harness kodu ise birebir aynı. Dört davranışı test
-ediyoruz:
-
-1. Araç sonuçları modele doğru `tool_use_id` ile geri dönüyor mu?
-2. Kullanıcı onay vermezse fatura gerçekten ödenmemiş olarak kalıyor mu?
-3. Olmayan bir fatura (`F-999`) hatası modele iletiliyor mu?
-4. Kendini tekrar eden bir model `max_turns` sınırında durduruluyor mu?
-
-```bash
-$ python3 -m pytest -v
-test_harness.py::test_tool_results_are_fed_back PASSED                   [ 25%]
-test_harness.py::test_denied_action_does_not_change_state PASSED         [ 50%]
-test_harness.py::test_tool_error_goes_back_to_model PASSED               [ 75%]
-test_harness.py::test_turn_limit_stops_runaway_loop PASSED               [100%]
-
-============================== 4 passed in 0.04s ===============================
-```
-
-Başarılı bir koşuda harness'ın logu şöyle görünüyor:
-
-```text
-[turn 1] list_overdue({'today': '2026-12-03'}) -> [{"id": "F-101", "customer": "Acme", "amount": 1200, "due": "2026-11-20", "paid"
-[turn 2] mark_paid({'invoice_id': 'F-101'}) -> {"id": "F-101", "customer": "Acme", "amount": 1200, "due": "2026-11-20", "paid":
-```
-
-Bir not: testlerin ilk sürümü yanlıştı. Harness her adımda aynı `messages`
-listesine ekleme yaptığı için sahte istemcinin kaydettiği "ikinci çağrı" aslında
-listenin son hâlini gösteriyordu. Bu, harness'ı loglarken de karşına çıkacak
-bir tuzak: kayıt alırken referansı değil, o anın kopyasını sakla.
+Aracı gerçekten çalıştıran `execute` fonksiyonunda iki karar var. `mark_paid`
+gibi durum değiştiren araçlar önce bir insana soruluyor. Bir araç hata verdiğinde
+de program çökmüyor; hata `is_error` işaretiyle modele geri gönderiliyor, böylece
+model olmayan bir fatura numarası verdiyse bunu görüp düzeltebiliyor. `maxTurns`
+sonsuz döngüye karşı emniyet kemeri, `console.log` satırı da en ilkel hâliyle
+gözlemlenebilirlik.
 
 Bu yaklaşık 100 satır, Claude Code'un yaptığı işin çok küçük bir kesiti. Ama iskelet aynı:
 döngü, araçlar, izin kapısı, hata geri bildirimi, sınır ve log.
